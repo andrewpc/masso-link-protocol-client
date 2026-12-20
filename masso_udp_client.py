@@ -31,7 +31,6 @@ class MassoClient:
         self.tool_data = {}
         self.monitor_mode = False
         self.log_file = None
-        self._last_tool_index = 1  # For paginated tool loading (1-based indexing)
         self._upload_ack_received = threading.Event()  # For synchronous upload
         self._last_ack_packet = None  # Stores last upload ACK payload
         self.job_count = None  # Latest job counter from status packets
@@ -180,89 +179,109 @@ class MassoClient:
         
         return False
             
-    def get_tools(self, start_index=1, batch_size=10):
-        """Request list of tools progressively until empty tool found."""
+    # The lathe tool table holds tools 1-100. Index 0 is the "Dry Run-Laser Pointer"
+    # entry, not a tool. Unused or out-of-range indices reply with an empty name.
+    MAX_TOOL_INDEX = 100
+
+    @classmethod
+    def parse_tool_range(cls, text):
+        """Parse 'N' or 'A-B' into (start, end), within 1..MAX_TOOL_INDEX."""
+        text = (text or '').strip()
+        try:
+            if '-' in text:
+                a, b = text.split('-', 1)
+                start, end = int(a), int(b)
+            else:
+                start = end = int(text)
+        except ValueError:
+            raise ValueError(f"Bad tool range '{text}': use N or A-B, e.g. 1-100")
+        if not (1 <= start <= end <= cls.MAX_TOOL_INDEX):
+            raise ValueError(f"Tool range must be within 1-{cls.MAX_TOOL_INDEX} with start <= end")
+        return start, end
+
+    def get_tools(self, start_index=1, end_index=None, batch_size=10, timeout=2.0, show=True):
+        """Read tool slots start_index..end_index (default: the whole table, 1-100).
+
+        Empty slots do not stop the read: on the lathe T9-T49 are empty and T50/T51
+        exist. Empty slots are kept out of the result and the printed list.
+        Returns {index: name} for named tools, {} if the controller replied but no
+        slot in the range is named, or None if nothing came back at all.
+        """
         if not self.connected:
             print("[-] Not connected")
-            return
-        
-        # Check if we're receiving any data at all
+            return None
+        if end_index is None:
+            end_index = self.MAX_TOOL_INDEX
+        start_index, end_index = self.parse_tool_range(f"{start_index}-{end_index}")
+
         initial_packet_count = self._packets_received
-        
-        # Request tools in batches until we get an empty response
-        requests_sent = 0
-        batch_size = 10
-        current_index = start_index
-        
-        while True:
-            # Request next batch
-            for idx in range(current_index, current_index + batch_size):
+        indices = list(range(start_index, end_index + 1))
+        # Forget earlier reads of this range so a deleted name is not reported
+        for idx in indices:
+            self.tool_data.pop(idx, None)
+
+        missing = []
+        for b in range(0, len(indices), batch_size):
+            batch = indices[b:b + batch_size]
+            for idx in batch:
                 try:
                     pkt = self._build_tool_request_packet(idx)
-                    self.send_packet(pkt, silent=False, message=f"Requesting Tool {idx}")
-                    requests_sent += 1
+                    self.send_packet(pkt, silent=not self.debug, message=f"Requesting Tool {idx}")
                 except Exception as e:
                     print(f"[-] Error requesting tool {idx}: {e}")
-            
-            # Wait for responses
-            time.sleep(2.0)  # Increased from 0.5 to 2.0 seconds
-            
-            # Check if we received any new tools in this batch
-            batch_start = current_index
-            batch_end = current_index + batch_size - 1
-            new_tools_in_batch = any(i in self.tool_data for i in range(batch_start, batch_end + 1))
-            
-            # Check if we hit an empty tool
-            found_empty = False
-            for idx in range(batch_start, batch_end + 1):
-                if idx in self.tool_data:
-                    tool_name = self.tool_data[idx].strip()
-                    if not tool_name or tool_name == '':
-                        print(f"\n[+] Found empty tool at index {idx}. Stopping.")
-                        found_empty = True
-                        self._last_tool_index = idx
-                        break
-            
-            if not new_tools_in_batch or found_empty:
-                # No new tools received or found empty tool, assume we're done
+            # Wait until every slot in the batch has answered, or the timeout
+            deadline = time.time() + timeout
+            while time.time() < deadline and any(i not in self.tool_data for i in batch):
+                time.sleep(0.02)
+            batch_missing = [i for i in batch if i not in self.tool_data]
+            missing.extend(batch_missing)
+            if batch_missing and len(batch_missing) == len(batch) and self._packets_received == initial_packet_count:
+                # Not a single packet since we started: the controller is not answering
                 break
-                
-            current_index += batch_size
-            
-            # Show progress
-            tools_received = len([t for t in self.tool_data.values() if t.strip()])
-            print(f"    Received {tools_received} tools so far, continuing...")
-        
-        # Check if we received any responses at all
-        if initial_packet_count == self._packets_received:
+
+        if self._packets_received == initial_packet_count:
             print("[-] No tool data received - controller may not be responding")
+            print("    (if nothing replies at all, check no other client instance holds UDP port 11000)")
+            return None
+
+        tools = {i: self.tool_data[i] for i in indices
+                 if i in self.tool_data and self.tool_data[i].strip()}
+        if show:
+            self.show_tools(tools)
+            print(f"[+] {len(tools)} named tool(s) in slots {start_index}-{end_index}")
+        if missing:
+            print(f"[!] No reply for slot(s): {self._format_indices(missing)}")
+        return tools
+
+    @staticmethod
+    def _format_indices(indices):
+        """Compact list like '3, 7-9'."""
+        out, run = [], []
+        for i in sorted(indices):
+            if run and i == run[-1] + 1:
+                run.append(i)
+            else:
+                if run:
+                    out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+                run = [i]
+        if run:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+        return ", ".join(out)
+
+    def show_tools(self, tools=None):
+        """Display named tools; empty slots are skipped."""
+        if tools is None:
+            tools = self.tool_data
+        named = {i: n for i, n in tools.items() if 1 <= i and n.strip()}
+        if not named:
+            print("[-] No named tools")
             return
-        
-        self.show_tools()
-        
-        tools_received = len([t for t in self.tool_data.values() if t.strip()])
-        if not found_empty:
-            print(f"\n[+] Loaded all {tools_received} available tools.")
-            self._last_tool_index = 0
-        else:
-            print(f"[+] Total tools loaded: {tools_received}")
-        
-        # Return the tool data
-        return self.tool_data if self.tool_data else None
-    
-    def show_tools(self):
-        """Display collected tool data."""
-        if not self.tool_data:
-            print("[-] No tool data received")
-            return
-            
+
         print("\n=== Tool List ===")
         print(f"{'Tool':<5} {'Name':<20}")
         print("-" * 30)
-        
-        for index in sorted(self.tool_data.keys()):
-            name = self.tool_data[index]
-            print(f"{index:<5} {name}")
+        for index in sorted(named):
+            print(f"T{index:<4} {named[index]}")
         print("-" * 30)
 
     def _calculate_checksum(self, data):
@@ -1099,14 +1118,16 @@ class MassoClient:
             self.log_file.close()
 
 
-def tools_mode(client, enable_logging=False):
-    """Run tools mode - get tool list and exit."""
+def tools_mode(client, enable_logging=False, tool_range=None):
+    """Run tools mode - read the tool table (default all slots 1-100) and exit."""
     if enable_logging:
         client.toggle_logging()
-    
-    print("Getting tool list...")
-    client.get_tools(client._last_tool_index)
+
+    start, end = tool_range or (1, client.MAX_TOOL_INDEX)
+    print(f"Getting tool list (slots {start}-{end})...")
+    tools = client.get_tools(start, end)
     print("Tool list complete.")
+    return tools
 
 def upload_mode(client, args, enable_logging=False):
     """Run upload mode - upload file(s) and exit."""
@@ -1204,7 +1225,7 @@ def interactive_mode(host, debug=False):
         print("    - Wrong IP address or controller is offline")
         print("[*] Try the 'status' command to check manually")
     
-    print("\nCommands: status, tools, monitor, log, upload <file>, watch <dir>, watchoff, clearwatch <dir>, send <hex>, connect [IP], handshake, subscribe, quit")
+    print("\nCommands: status, tools [A-B], monitor, log, upload <file>, watch <dir>, watchoff, clearwatch <dir>, send <hex>, connect [IP], handshake, subscribe, quit")
     
     try:
         while True:
@@ -1227,9 +1248,15 @@ def interactive_mode(host, debug=False):
                     print("Usage: connect <IP address>")
             elif cmd_lower == 'status':
                 client.show_status()
-            elif cmd_lower == 'tools':
-                # Load tools progressively until empty tool found
-                client.get_tools(client._last_tool_index)
+            elif cmd_lower == 'tools' or cmd_lower.startswith('tools '):
+                # Read every slot (1-100) or a range: tools 40-60
+                arg = cmd[5:].strip()
+                try:
+                    start, end = client.parse_tool_range(arg) if arg else (1, client.MAX_TOOL_INDEX)
+                except ValueError as e:
+                    print(f"[-] {e}")
+                else:
+                    client.get_tools(start, end)
             elif cmd_lower == 'monitor':
                 client.toggle_monitor()
             elif cmd_lower == 'log':
@@ -1277,7 +1304,9 @@ def main():
     parser.add_argument('--interactive', action='store_true', 
                        help='Run in interactive mode')
     parser.add_argument('--tools', action='store_true',
-                       help='Get tool list and exit')
+                       help='Read the tool table (all slots 1-100, empty slots skipped) and exit')
+    parser.add_argument('--tool-range', metavar='A-B',
+                       help='With --tools: read only slots A-B (or a single slot N)')
     parser.add_argument('--status', action='store_true',
                        help='Show current status and exit')
     parser.add_argument('--reset-job-count', action='store_true',
@@ -1302,6 +1331,15 @@ def main():
                        help='Enable debug mode - log all raw packets')
     
     args = parser.parse_args()
+
+    tool_range = None
+    if args.tool_range:
+        if not args.tools:
+            parser.error("--tool-range needs --tools")
+        try:
+            tool_range = MassoClient.parse_tool_range(args.tool_range)
+        except ValueError as e:
+            parser.error(str(e))
     
     # Default to interactive mode if no other mode specified
     if not any([args.tools, args.reset_job_count, args.upload, args.watch is not None, args.monitor, args.test_packet, args.test_sequence]):
@@ -1322,7 +1360,7 @@ def main():
             client.connect()
             
             if args.tools:
-                tools_mode(client, args.log)
+                tools_mode(client, args.log, tool_range)
             elif args.reset_job_count:
                 # Wait briefly for a status packet so the running check has data
                 time.sleep(1.5)

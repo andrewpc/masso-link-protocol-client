@@ -87,6 +87,7 @@ Every other type byte from 0x00 to 0xFF except 0x01-0x03, 0x08, 0x0A and 0x0B wa
   - Tool name starts at byte 6, null-terminated
   - Index 0 is a real entry (v5.13 lathe: "Dry Run-Laser Pointer"), not an error.
   - An unused index (0x32, 0xFF tested) returns `00 ff 01 00 00 00 01 00 00 00 00` from byte 6 instead of a name. Do not treat those bytes as text.
+  - The lathe tool table has 100 slots (indices 1-100). Unused slots can sit between used ones (v5.13 lathe: T1-T8 used, T9-T49 empty, T50-T51 used), so an empty name does not mark the end of the table. The client reads 1-100 and skips empty names.
   - Bytes after the name's null terminator are stale buffer content, not tool data: they held fragments of file names uploaded earlier (`zz.nc`, `t-2.nc`). Ignore them.
 
 ### File Upload - Start Upload (Type 0x0A)

@@ -3,6 +3,7 @@
 Test runner for MASSO UDP Client
 
 Runs all test suites and provides summary.
+Usage: python run_tests.py [--offline]   (--offline skips test_real_controller.py)
 """
 
 import sys
@@ -47,6 +48,10 @@ def main():
         'test_masso_client.py', # Comprehensive unit tests
         'test_real_controller.py', # Real controller integration tests (run last)
     ]
+    # --offline skips the real controller tests (they need the MASSO on the
+    # network and UDP port 11000 free of other client instances)
+    if '--offline' in sys.argv[1:]:
+        test_files.remove('test_real_controller.py')
     
     results = {}
     

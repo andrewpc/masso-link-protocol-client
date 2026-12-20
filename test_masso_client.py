@@ -320,7 +320,11 @@ def run_tests():
         TestProtocolCompliance,
         TestToolDataExtraction,
         TestStatusPacketParsing,
-        TestFilenameValidation
+        TestFilenameValidation,
+        TestDatePrefix,
+        TestUploadPackets,
+        TestResetJobCount,
+        TestToolTableRead,
     ]
     
     for test_class in test_classes:
@@ -403,6 +407,76 @@ class TestResetJobCount(unittest.TestCase):
 
     def test_no_reply_returns_none(self):
         self.assertIsNone(self.client.reset_job_count(timeout=0.1))
+
+
+class TestToolTableRead(unittest.TestCase):
+    """get_tools reads every slot and skips empty ones (lathe: T1-T8, T50, T51)"""
+
+    LATHE = {**{i: f"Tool {i}" for i in range(1, 9)},
+             50: "Drill 5.05 - Carbide", 51: "Drill 7 - HSS Jobber"}
+
+    def setUp(self):
+        self.client = MassoClient(host="127.0.0.1")
+        self.client.connected = True
+        self.requested = []
+        self.client.send_packet = Mock(side_effect=self._controller)
+
+    def _controller(self, pkt, silent=False, message=None):
+        """Answer like the controller: a name, or an empty name for an unused slot."""
+        idx = pkt[5]
+        self.requested.append(idx)
+        self.client._packets_received += 1
+        self.client.tool_data[idx] = self.LATHE.get(idx, "")
+
+    def test_reads_past_gap(self):
+        tools = self.client.get_tools(timeout=0.2, show=False)
+        self.assertEqual(tools, self.LATHE)
+        self.assertEqual(self.requested, list(range(1, 101)))
+
+    def test_empty_slots_not_listed(self):
+        tools = self.client.get_tools(timeout=0.2, show=False)
+        self.assertNotIn(9, tools)
+        self.assertNotIn(49, tools)
+
+    def test_range(self):
+        tools = self.client.get_tools(45, 55, timeout=0.2, show=False)
+        self.assertEqual(tools, {50: "Drill 5.05 - Carbide", 51: "Drill 7 - HSS Jobber"})
+        self.assertEqual(self.requested, list(range(45, 56)))
+
+    def test_range_all_empty_returns_empty_dict(self):
+        self.assertEqual(self.client.get_tools(20, 30, timeout=0.2, show=False), {})
+
+    def test_stale_names_cleared(self):
+        self.client.tool_data[60] = "Deleted tool"
+        tools = self.client.get_tools(timeout=0.2, show=False)
+        self.assertNotIn(60, tools)
+
+    def test_no_reply_at_all_returns_none(self):
+        self.client.send_packet = Mock()
+        self.assertIsNone(self.client.get_tools(timeout=0.05, show=False))
+        # Gives up after the first silent batch instead of waiting on all 100 slots
+        self.assertEqual(self.client.send_packet.call_count, 10)
+
+    def test_never_requests_beyond_table(self):
+        with self.assertRaises(ValueError):
+            self.client.get_tools(1, 101, timeout=0.05, show=False)
+        self.client.send_packet.assert_not_called()
+
+    def test_parse_tool_range(self):
+        self.assertEqual(MassoClient.parse_tool_range("1-100"), (1, 100))
+        self.assertEqual(MassoClient.parse_tool_range("50"), (50, 50))
+        for bad in ("0-5", "5-1", "1-101", "x", ""):
+            with self.assertRaises(ValueError):
+                MassoClient.parse_tool_range(bad)
+
+    def test_show_tools_skips_empty(self):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.client.show_tools({1: "CCMT Right", 9: "", 50: "Drill 5.05 - Carbide"})
+        out = buf.getvalue()
+        self.assertIn("T50", out)
+        self.assertNotIn("T9 ", out)
 
 
 if __name__ == '__main__':

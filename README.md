@@ -98,6 +98,7 @@ python masso_udp_client.py --host 192.168.1.50 --watch
 ```bash
 python masso_udp_client.py --host <IP> --tools
 python masso_udp_client.py --host <IP> --tools --log  # With logging
+python masso_udp_client.py --host <IP> --tools --tool-range 45-55  # Only slots 45-55
 ```
 
 **Reset the Job Counter**
@@ -222,7 +223,7 @@ Requires Python 3.6 or higher.
 ### Interactive Mode Commands
 Once in interactive mode, available commands:
 - `status` - Show current machine status
-- `tools` - Request and display the tool list
+- `tools` - Read and display the tool list (all slots; `tools 45-55` for a range)
 - `monitor` - Toggle real-time status monitoring (shows changes as they happen)
 - `log` - Toggle logging to file (creates timestamped log files)
 - `upload <file>` - Upload a G-code/NC file to the controller
@@ -238,7 +239,8 @@ Once in interactive mode, available commands:
 ### Command-Line Options
 - `--host IP` - MASSO controller IP address (required)
 - `--interactive` - Run in interactive mode (default)
-- `--tools` - Get tool list and exit
+- `--tools` - Read the tool table (slots 1-100, empty slots skipped) and exit
+- `--tool-range A-B` - With `--tools`, read only slots A-B (or one slot N)
 - `--upload FILE[:REMOTE]` - Upload file(s). Use FILE:REMOTE to specify remote path
 - `--date-prefix` - Add an MMDD- prefix to uploaded filenames (with `--upload` or `--watch`)
 - `--watch [DIR]` - Watch directory for .nc file changes (default: current directory)
@@ -428,7 +430,10 @@ The client automatically detects feed hold conditions by monitoring:
 ## Tool Management
 
 The client can request the complete tool list from the controller:
-- Tools are requested progressively until an empty slot is found
+- By default every slot of the tool table (T1-T100) is read; empty slots are skipped, not treated as the end of the table (a lathe with T1-T8 and T50-T51 lists all ten)
+- `--tool-range A-B` (or interactive `tools A-B`) reads only part of the table, e.g. `--tools --tool-range 45-55`
+- Requests go out in batches of 10; each batch waits only until all its slots have replied (2 s at most), so a full read takes about a second
+- If nothing at all comes back, the read stops after the first batch and says so (usually another client instance holds UDP port 11000)
 - Tool names are decoded and displayed in a formatted table
 
 ## Device Information
@@ -452,7 +457,7 @@ The client can request the complete tool list from the controller:
 python -m unittest test_masso_client test_simple
 ```
 
-`run_tests.py` also runs `test_real_controller.py`, which connects to the hardcoded IP `192.168.1.32` and uploads a file named `test.nc`, overwriting any file with that name on the controller.
+`run_tests.py` also runs `test_real_controller.py`, which connects to the hardcoded IP `192.168.1.32` and uploads a file named `test.nc`, overwriting any file with that name on the controller. Use `python run_tests.py --offline` to skip it.
 
 ## Contributing
 
